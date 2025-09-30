@@ -4,7 +4,9 @@ import tempfile
 import shutil
 import time
 import atexit
+import gc
 from pathlib import Path
+from typing import Any, Dict, Optional
 import google.generativeai as genai
 from dotenv import load_dotenv
 
@@ -18,7 +20,7 @@ load_dotenv()  # Also try default loading
 print(f"Current working directory: {os.getcwd()}")
 print(f".env file path: {env_file}")
 print(f".env file exists: {env_file.exists()}")
-print(f"GOOGLE_API_KEY from env: {os.getenv('GOOGLE_API_KEY', 'NOT_FOUND')[:20]}..." if os.getenv('GOOGLE_API_KEY') else "GOOGLE_API_KEY: NOT_FOUND")
+# API key loaded (hidden for security)
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader
 try:
@@ -37,6 +39,272 @@ import logging
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+class AutomatedDatabaseManager:
+    """
+    Automated Database Management System for seamless database operations
+    """
+    
+    def __init__(self, base_db_path: str = "chroma_db", collection_name: str = "policy_documents"):
+        self.base_db_path = base_db_path
+        self.collection_name = collection_name
+        self.client = None
+        self.collections_cache = {}
+        self.connection_status = {
+            'connected': False,
+            'last_check': 0,
+            'retry_count': 0,
+            'max_retries': 3
+        }
+        
+    def _get_database_path(self) -> str:
+        """
+        Determine the correct database path based on existing databases
+        """
+        # Check if primary database exists and is accessible
+        if os.path.exists(self.base_db_path):
+            try:
+                # Test if we can connect to the primary database
+                test_client = chromadb.PersistentClient(
+                    path=self.base_db_path,
+                    settings=Settings(anonymized_telemetry=False, allow_reset=True)
+                )
+                test_client.heartbeat()  # Test connection
+                return self.base_db_path
+            except Exception:
+                pass
+        
+        # Look for alternative databases
+        existing_dbs = glob.glob(f"{self.base_db_path}_*")
+        if existing_dbs:
+            # Try each existing database
+            for db_path in sorted(existing_dbs, key=os.path.getctime, reverse=True):
+                try:
+                    test_client = chromadb.PersistentClient(
+                        path=db_path,
+                        settings=Settings(anonymized_telemetry=False, allow_reset=True)
+                    )
+                    test_client.heartbeat()
+                    return db_path
+                except Exception:
+                    continue
+        
+        # No existing database found or all failed, return primary path for creation
+        return self.base_db_path
+    
+    def _create_client(self, db_path: str) -> chromadb.PersistentClient:
+        """
+        Create a ChromaDB client with proper error handling
+        """
+        try:
+            client = chromadb.PersistentClient(
+                path=db_path,
+                settings=Settings(
+                    anonymized_telemetry=False,
+                    allow_reset=True
+                )
+            )
+            # Test the connection
+            client.heartbeat()
+            return client
+        except Exception as e:
+            logger.error(f"Failed to create client for {db_path}: {e}")
+            raise
+    
+    def connect(self) -> bool:
+        """
+        Establish database connection with automatic handling
+        """
+        try:
+            # Get the appropriate database path
+            db_path = self._get_database_path()
+            
+            # Create client
+            self.client = self._create_client(db_path)
+            
+            # Update connection status
+            self.connection_status.update({
+                'connected': True,
+                'last_check': time.time(),
+                'retry_count': 0
+            })
+            
+            # Cache all collections
+            self._refresh_collections_cache()
+            
+            logger.info(f"✅ Successfully connected to database: {db_path}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Database connection failed: {e}")
+            self.connection_status.update({
+                'connected': False,
+                'last_check': time.time(),
+                'retry_count': self.connection_status['retry_count'] + 1
+            })
+            return False
+    
+    def _refresh_collections_cache(self):
+        """
+        Fetch and cache all available collections
+        """
+        try:
+            if not self.client:
+                return
+            
+            collections = self.client.list_collections()
+            self.collections_cache = {
+                col.name: {
+                    'collection': col,
+                    'metadata': col.metadata,
+                    'count': col.count(),
+                    'last_updated': time.time()
+                }
+                for col in collections
+            }
+            
+            logger.info(f"📚 Cached {len(self.collections_cache)} collections")
+            
+        except Exception as e:
+            logger.error(f"Failed to refresh collections cache: {e}")
+            self.collections_cache = {}
+    
+    def get_or_create_collection(self, collection_name: str = None) -> Any:
+        """
+        Get existing collection or create new one with automatic handling
+        """
+        if not collection_name:
+            collection_name = self.collection_name
+        
+        try:
+            # Check cache first
+            if collection_name in self.collections_cache:
+                cached_info = self.collections_cache[collection_name]
+                # Verify collection is still valid
+                try:
+                    cached_info['collection'].count()
+                    return cached_info['collection']
+                except Exception:
+                    # Collection is stale, remove from cache
+                    del self.collections_cache[collection_name]
+            
+            # Try to get existing collection
+            try:
+                collection = self.client.get_collection(name=collection_name)
+                # Update cache
+                self.collections_cache[collection_name] = {
+                    'collection': collection,
+                    'metadata': collection.metadata,
+                    'count': collection.count(),
+                    'last_updated': time.time()
+                }
+                logger.info(f"📚 Retrieved existing collection: {collection_name}")
+                return collection
+                
+            except Exception:
+                # Collection doesn't exist, create it
+                collection = self.client.create_collection(
+                    name=collection_name,
+                    metadata={"hnsw:space": "cosine"}
+                )
+                # Update cache
+                self.collections_cache[collection_name] = {
+                    'collection': collection,
+                    'metadata': collection.metadata,
+                    'count': 0,
+                    'last_updated': time.time()
+                }
+                logger.info(f"🆕 Created new collection: {collection_name}")
+                return collection
+                
+        except Exception as e:
+            logger.error(f"Failed to get/create collection {collection_name}: {e}")
+            raise
+    
+    def auto_reconnect(self) -> bool:
+        """
+        Automatic reconnection with exponential backoff
+        """
+        if self.connection_status['retry_count'] >= self.connection_status['max_retries']:
+            logger.error("Max reconnection attempts reached")
+            return False
+        
+        # Exponential backoff
+        wait_time = min(2 ** self.connection_status['retry_count'], 30)
+        time.sleep(wait_time)
+        
+        # Cleanup existing connections
+        self.cleanup()
+        
+        # Attempt reconnection
+        return self.connect()
+    
+    def is_healthy(self) -> Dict[str, Any]:
+        """
+        Check database health and connection status
+        """
+        health_status = {
+            'connected': False,
+            'collections_count': 0,
+            'total_documents': 0,
+            'last_check': time.time(),
+            'errors': []
+        }
+        
+        try:
+            if self.client:
+                # Test connection
+                self.client.heartbeat()
+                health_status['connected'] = True
+                
+                # Count collections and documents
+                health_status['collections_count'] = len(self.collections_cache)
+                health_status['total_documents'] = sum(
+                    info['count'] for info in self.collections_cache.values()
+                )
+                
+        except Exception as e:
+            health_status['errors'].append(str(e))
+            health_status['connected'] = False
+        
+        return health_status
+    
+    def cleanup(self):
+        """
+        Clean up database connections and resources
+        """
+        try:
+            if self.client:
+                try:
+                    if hasattr(self.client, 'close'):
+                        self.client.close()
+                except Exception:
+                    pass
+                finally:
+                    self.client = None
+            
+            self.collections_cache.clear()
+            self.connection_status['connected'] = False
+            
+            # Force garbage collection
+            gc.collect()
+            time.sleep(0.1)
+            
+        except Exception as e:
+            logger.error(f"Cleanup error: {e}")
+    
+    def get_collections_info(self) -> Dict[str, Any]:
+        """
+        Get information about all cached collections
+        """
+        return {
+            name: {
+                'count': info['count'],
+                'metadata': info['metadata'],
+                'last_updated': info['last_updated']
+            }
+            for name, info in self.collections_cache.items()
+        }
 
 # Page configuration
 st.set_page_config(
@@ -81,11 +349,15 @@ class PolicyExplainerRAG:
         self.embeddings = None
         self.vectorstore = None
         self.llm = None
-        self.client = None
-        self.collection = None
-        # Load configuration from environment variables
+        
+        # Initialize automated database manager
         self.db_path = os.getenv("CHROMA_DB_PATH", "chroma_db")
         self.collection_name = os.getenv("COLLECTION_NAME", "policy_documents")
+        self.db_manager = AutomatedDatabaseManager(self.db_path, self.collection_name)
+        
+        # Legacy properties for backward compatibility
+        self.client = None
+        self.collection = None
         
         # Register cleanup function for graceful shutdown
         import atexit
@@ -104,10 +376,9 @@ class PolicyExplainerRAG:
             
             if api_key:
                 genai.configure(api_key=api_key)
-                st.success("✅ Google API Key loaded successfully")
+                # API key configured (hidden for security)
             else:
                 st.error("⚠️ Google API Key not found. Please set GOOGLE_API_KEY in .env file, environment variables, or Streamlit secrets.")
-                st.info("💡 You can also enter your API key in the sidebar.")
                 return False
                 
             # Get model name from environment variable
@@ -168,85 +439,23 @@ class PolicyExplainerRAG:
         raise Exception("Failed to initialize embeddings with any configuration")
     
     def setup_persistent_vectorstore(self):
-        """Setup persistent ChromaDB"""
+        """Setup persistent ChromaDB with automated management"""
         try:
-            # Load configuration from environment
-            db_path = os.getenv("CHROMA_DB_PATH", "chroma_db")
-            collection_name = os.getenv("COLLECTION_NAME", "policy_documents")
+            # Attempt automatic connection
+            if not self.db_manager.connect():
+                # Try auto-reconnect if initial connection fails
+                if not self.db_manager.auto_reconnect():
+                    st.error("❌ Failed to establish database connection after multiple attempts")
+                    return False
             
-            self.db_path = db_path
-            self.collection_name = collection_name
+            # Get or create collection automatically
+            self.collection = self.db_manager.get_or_create_collection()
             
-            # Use safe database operation for connection
-            def connect_to_database():
-                # First, try to use the primary database path
-                try:
-                    client = chromadb.PersistentClient(
-                        path=self.db_path,
-                        settings=Settings(
-                            anonymized_telemetry=False,
-                            allow_reset=True
-                        )
-                    )
-                    st.info(f"✅ Connected to existing database: {self.db_path}")
-                    return client
-                    
-                except Exception as primary_error:
-                    # If primary path fails, look for existing alternative databases
-                    import glob
-                    existing_dbs = glob.glob(f"{db_path}_*")
-                    
-                    if existing_dbs:
-                        # Try to use the most recent existing alternative database
-                        latest_db = max(existing_dbs, key=os.path.getctime)
-                        try:
-                            self.db_path = latest_db
-                            client = chromadb.PersistentClient(
-                                path=self.db_path,
-                                settings=Settings(
-                                    anonymized_telemetry=False,
-                                    allow_reset=True
-                                )
-                            )
-                            st.info(f"✅ Connected to existing alternative database: {self.db_path}")
-                            return client
-                        except Exception:
-                            pass
-                    
-                    # If all existing databases fail, create a new one as last resort
-                    st.warning("⚠️ Creating new database due to connection issues...")
-                    import uuid
-                    self.db_path = f"{db_path}_{str(uuid.uuid4())[:8]}"
-                    client = chromadb.PersistentClient(
-                        path=self.db_path,
-                        settings=Settings(
-                            anonymized_telemetry=False,
-                            allow_reset=True
-                        )
-                    )
-                    st.info(f"🆕 Created new database: {self.db_path}")
-                    return client
+            # Update legacy properties for backward compatibility
+            self.client = self.db_manager.client
+            self.db_path = self.db_manager._get_database_path()
             
-            # Connect with retry logic
-            self.client = self.safe_database_operation(connect_to_database)
-            
-            # Get or create collection with retry logic
-            def get_or_create_collection():
-                try:
-                    collection = self.client.get_collection(name=self.collection_name)
-                    st.info("📚 Using existing document collection")
-                    return collection
-                except:
-                    collection = self.client.create_collection(
-                        name=self.collection_name,
-                        metadata={"hnsw:space": "cosine"}
-                    )
-                    st.info("🆕 Created new document collection")
-                    return collection
-            
-            self.collection = self.safe_database_operation(get_or_create_collection)
-            
-            # Initialize vectorstore with existing collection
+            # Initialize vectorstore with the automated collection
             self.vectorstore = Chroma(
                 client=self.client,
                 collection_name=self.collection_name,
@@ -254,11 +463,37 @@ class PolicyExplainerRAG:
                 persist_directory=self.db_path
             )
             
+            # Display connection status
+            health = self.db_manager.is_healthy()
+            if health['connected']:
+                st.success(f"✅ Database connected: {self.db_path}")
+                st.info(f"📚 Collections: {health['collections_count']}, Documents: {health['total_documents']}")
+                
+                # Show collections info if multiple exist
+                collections_info = self.db_manager.get_collections_info()
+                if len(collections_info) > 1:
+                    with st.expander("📁 Available Collections"):
+                        for name, info in collections_info.items():
+                            is_current = name == self.collection_name
+                            status = "🟢 (Active)" if is_current else "⚪"
+                            st.text(f"{status} {name}: {info['count']} documents")
+            else:
+                st.warning("⚠️ Database connection established but health check failed")
+            
             return True
             
         except Exception as e:
             st.error(f"❌ Error setting up vector database: {str(e)}")
             logger.error(f"Vectorstore setup error: {e}")
+            
+            # Attempt one more auto-recovery
+            try:
+                if self.db_manager.auto_reconnect():
+                    st.info("🔄 Auto-recovery successful, retrying setup...")
+                    return self.setup_persistent_vectorstore()
+            except Exception:
+                pass
+            
             return False
     
     def reset_database(self):
@@ -416,45 +651,51 @@ class PolicyExplainerRAG:
             return [], []
     
     def check_database_health(self):
-        """Check database connection health and return status"""
+        """Check database connection health using automated database manager"""
         try:
+            # Use the automated database manager's health check
+            if hasattr(self, 'db_manager') and self.db_manager:
+                automated_health = self.db_manager.is_healthy()
+                
+                # Convert to legacy format for backward compatibility
+                health_status = {
+                    'database_connected': automated_health['connected'],
+                    'collection_accessible': automated_health['connected'],  # If connected, collection is accessible
+                    'document_count': automated_health['total_documents'],
+                    'database_path': self.db_path if hasattr(self, 'db_path') else self.db_manager._get_database_path(),
+                    'last_check': time.time(),
+                    'errors': []
+                }
+                
+                # Add any connection issues as errors
+                if not automated_health['connected']:
+                    health_status['errors'].append("Database connection failed")
+                
+                return health_status
+            
+            # Fallback to legacy health check if automated manager not available
             health_status = {
                 'database_connected': False,
                 'collection_accessible': False,
                 'document_count': 0,
-                'database_path': self.db_path,
+                'database_path': self.db_path if hasattr(self, 'db_path') else 'unknown',
                 'last_check': time.time(),
-                'errors': []
+                'errors': ['Automated database manager not initialized']
             }
             
-            # Check if database path exists
-            if not os.path.exists(self.db_path):
-                health_status['errors'].append(f"Database path does not exist: {self.db_path}")
-                return health_status
-            
-            # Check client connection
-            if self.client is None:
-                health_status['errors'].append("Database client is not initialized")
-                return health_status
-            
-            try:
-                # Test client connection by listing collections
-                collections = self.client.list_collections()
-                health_status['database_connected'] = True
-                
-                # Check if our collection exists and is accessible
-                if self.collection is not None:
-                    try:
+            # Try basic connection check
+            if hasattr(self, 'client') and self.client is not None:
+                try:
+                    collections = self.client.list_collections()
+                    health_status['database_connected'] = True
+                    
+                    if hasattr(self, 'collection') and self.collection is not None:
                         count = self.collection.count()
                         health_status['collection_accessible'] = True
                         health_status['document_count'] = count
-                    except Exception as e:
-                        health_status['errors'].append(f"Collection access error: {str(e)}")
-                else:
-                    health_status['errors'].append("Collection is not initialized")
-                    
-            except Exception as e:
-                health_status['errors'].append(f"Client connection error: {str(e)}")
+                        health_status['errors'] = []  # Clear errors if everything works
+                except Exception as e:
+                    health_status['errors'].append(f"Connection test failed: {str(e)}")
             
             return health_status
             
@@ -463,7 +704,7 @@ class PolicyExplainerRAG:
                 'database_connected': False,
                 'collection_accessible': False,
                 'document_count': 0,
-                'database_path': self.db_path,
+                'database_path': getattr(self, 'db_path', 'unknown'),
                 'last_check': time.time(),
                 'errors': [f"Health check failed: {str(e)}"]
             }
@@ -687,37 +928,6 @@ def main():
     with st.sidebar:
         st.header("⚙️ Configuration")
         
-        # API Key input and validation
-        current_api_key = os.getenv("GOOGLE_API_KEY", "")
-        
-        # Show current API key status
-        if current_api_key:
-            st.success(f"🔑 API Key loaded: {current_api_key[:20]}...")
-        else:
-            st.warning("⚠️ No API Key found in environment")
-        
-        # API Key input field
-        api_key_input = st.text_input(
-            "Google API Key (override)",
-            value="",
-            type="password",
-            help="Enter your Google API key for Gemini model (will override .env file)",
-            placeholder="Enter API key to override environment"
-        )
-        
-        # Handle API key updates
-        if api_key_input and api_key_input.strip():
-            # Validate API key format (basic check)
-            if api_key_input.startswith("AIza") and len(api_key_input) > 30:
-                os.environ["GOOGLE_API_KEY"] = api_key_input.strip()
-                genai.configure(api_key=api_key_input.strip())
-                st.success("🔑 API Key updated successfully!")
-                st.rerun()
-            else:
-                st.error("❌ Invalid API key format. Google API keys start with 'AIza'")
-        elif not current_api_key:
-            st.error("❌ Please set GOOGLE_API_KEY in .env file or enter it above")
-        
         # Database info
         st.header("📊 Database Status")
         
@@ -728,16 +938,39 @@ def main():
         if hasattr(rag, 'db_path') and rag.db_path:
             current_db = rag.db_path
             
-            # Health status indicator
+            # Health status indicator with automatic recovery
             if health['database_connected'] and health['collection_accessible']:
                 st.success(f"✅ Active database: `{current_db}`")
                 st.info(f"📚 Documents in database: {health['document_count']}")
             else:
-                st.warning(f"⚠️ Database issues detected: `{current_db}`")
-                if health['errors']:
-                    with st.expander("🔍 View errors"):
-                        for error in health['errors']:
-                            st.error(error)
+                # Attempt automatic recovery when issues are detected
+                with st.spinner("🔄 Recovering Database..."):
+                    if hasattr(rag, 'db_manager') and rag.db_manager:
+                        # Try automatic reconnection
+                        if rag.db_manager.auto_reconnect():
+                            st.success(f"✅ Auto-recovery successful! Database: `{current_db}`")
+                            # Refresh health status
+                            health = rag.check_database_health()
+                            if health['database_connected']:
+                                st.info(f"📚 Documents in database: {health['document_count']}")
+                            st.rerun()
+                        else:
+                            st.error(f"❌ Auto-recovery failed for: `{current_db}`")
+                            if health['errors']:
+                                with st.expander("🔍 View errors"):
+                                    for error in health['errors']:
+                                        st.error(error)
+                    else:
+                        # Fallback to legacy recovery
+                        if rag.auto_recover_connection():
+                            st.success("✅ Legacy auto-recovery successful!")
+                            st.rerun()
+                        else:
+                            st.warning(f"⚠️ Database issues detected: `{current_db}`")
+                            if health['errors']:
+                                with st.expander("🔍 View errors"):
+                                    for error in health['errors']:
+                                        st.error(error)
         else:
             st.warning("⚠️ No database initialized")
         
@@ -767,37 +1000,6 @@ def main():
         else:
             st.warning("⚠️ No databases found")
         
-        # Database management buttons
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            if st.button("🔄 Auto-Recover"):
-                with st.spinner("Attempting recovery..."):
-                    if rag.auto_recover_connection():
-                        st.success("✅ Recovery successful!")
-                        st.rerun()
-                    else:
-                        st.error("❌ Recovery failed")
-        
-        with col2:
-            if st.button("🗑️ Clear Database"):
-                try:
-                    removed_dirs, failed_dirs = rag.reset_database()
-                    
-                    if removed_dirs:
-                        st.success(f"🗑️ Database cleared successfully! Removed: {', '.join(removed_dirs)}")
-                    
-                    if failed_dirs:
-                        st.warning(f"⚠️ Could not remove some directories: {', '.join(failed_dirs)}")
-                        st.info("💡 Try stopping and restarting the application if files are locked.")
-                    
-                    if removed_dirs:  # Only rerun if something was actually removed
-                        st.rerun()
-                    
-                except Exception as e:
-                    st.error(f"❌ Error clearing database: {str(e)}")
-                    st.info("💡 Try stopping and restarting the application if files are locked.")
-        
         # Diagnostics section
         with st.expander("🔧 Advanced Diagnostics"):
             if st.button("📊 Run Diagnostics"):
@@ -813,12 +1015,18 @@ def main():
                         st.metric("Open Files", sys_info.get('open_files', 0))
                         st.metric("Active Connections", sys_info.get('connections', 0))
     
-    # Initialize components
+    # Initialize components with automatic recovery
     if not rag.initialize_components():
-        st.stop()
+        st.error("❌ Failed to initialize components. Please check your configuration.")
+        st.info("💡 Try refreshing the page or check the logs for more details.")
+        # Don't stop - allow user to see the error and potentially recover
     
-    if not rag.setup_persistent_vectorstore():
-        st.stop()
+    # Setup database with automatic management
+    with st.spinner("🔄 Initializing Database..."):
+        if not rag.setup_persistent_vectorstore():
+            st.error("❌ Database setup failed. The application will continue with limited functionality.")
+            st.info("💡 Some features may not work until the database connection is restored.")
+            # Don't stop - allow graceful degradation
     
     # Main content area
     col1, col2 = st.columns([1, 1])
