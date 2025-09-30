@@ -1,0 +1,36 @@
+#Git Ignore File
+# Ignore files
+__pycache__/
+*.env
+*.env.test
+*.env.prod
+*.env.stage
+*.env.dev
+*.env.local
+*.env.development
+*.env.production
+*.env.staging
+*.env.testing
+*.env.ci
+*.env.local
+*.env.development
+*.env.production
+*.env.staging
+*.env.testing
+*.env.ci
+*.env.local
+*.env.development
+*.env.production
+*.env.staging
+*.env.testing
+*.env.ci
+*.env.local
+*.env.development
+*.env.production
+*.env.staging
+*.env.testing
+*.env.ci
+*.env.local
+*.env.development
+*.env.production
+chroma_db
