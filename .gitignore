@@ -1,10 +1,61 @@
-#Git Ignore File
-# Ignore files
+# Git Ignore File
+
+# Python
 __pycache__/
-*.env
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Environment files
+.env
 *.env.prod
 *.env.dev
 *.env.local
 *.env.development
 *.env.production
-chroma_db
+
+# Database files
+chroma_db*
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+logs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+temp/
+tmp/
+
+#Virtual Env
+venv/
+.venv
