@@ -1,14 +1,16 @@
 # 📜 Policy & Regulation Explainer Chatbot
 
-This application solves the common problem of understanding complex legal and policy documents by providing an intelligent chatbot interface. Users can upload PDF documents and ask questions in natural language to receive clear, contextual explanations with source citations. The system uses advanced RAG techniques to retrieve relevant document sections and generate accurate, easy-to-understand responses.
+This application solves the common problem of understanding complex legal and policy documents by providing an intelligent chatbot interface. Users can upload PDF documents and ask questions in natural language to receive clear, contextual explanations with source citations. The system uses advanced RAG (Retrieval-Augmented Generation) techniques to retrieve relevant document sections and generate accurate, easy-to-understand responses.
 
 **Key Capabilities:**
 - Upload and process PDF policy documents, regulations, and legal texts
 - Ask questions in natural language and receive clear explanations
 - View source citations showing exactly which document sections were used
-- Persistent local database for storing processed documents
+- Persistent local ChromaDB vector database for storing processed documents
+- Both web interface and command-line interface support
+- Performance testing and benchmarking capabilities
 - Automated database health monitoring and recovery
-- Modern, responsive web interface
+- Modern, responsive web interface with Streamlit
 
 ## 🏗️ System Architecture
 
@@ -52,13 +54,21 @@ This application implements a sophisticated RAG architecture that combines docum
 
 ```
 policy-regulation-explainer-chatbot/
-├── 📄 app.py                    # Main Streamlit application
-├── 🚀 run.py                    # Launch script with dependency checking
-├── 📊 test_performance.py       # Performance testing and benchmarking
+├── 📄 main.py                   # Terminal interface & CLI commands
+├── 🌐 web.py                    # Streamlit web application
+├── ⚙️ config.py                 # Configuration management & environment settings
+├── 🗄️ database.py               # ChromaDB database operations & vector store
+├── 🤖 rag_system.py             # Complete RAG pipeline implementation
+├── 📊 test_performance.py       # Performance testing, analysis & benchmarking
 ├── 📋 requirements.txt          # Python dependencies
 ├── 🔧 .env.example             # Environment configuration template
+├── 🔧 .env                     # Environment variables (create from .env.example)
 ├── 📖 README.md                # Project documentation
-└── 🗃️ chroma_db/              # ChromaDB vector database (auto-created)
+├── 🗃️ chroma_db/              # ChromaDB vector database (auto-created)
+│   ├── chroma.sqlite3          # SQLite database file
+│   └── [collection-folders]/   # Vector embeddings storage
+├── 📁 venv/                    # Python virtual environment (auto-created)
+└── 📁 __pycache__/             # Python cache files (auto-created)
 ```
 
 ## 🚀 Installation Steps
@@ -90,12 +100,14 @@ pip install -r requirements.txt
 
 ### Step 4: Verify Installation
 ```bash
-# Check Python version
+# Check Python version (3.8+ required)
 python --version
 
 # Verify key packages
 pip list | grep streamlit
 pip list | grep google-generativeai
+pip list | grep chromadb
+pip list | grep langchain
 ```
 
 ## ⚙️ Configuration Instructions
@@ -112,10 +124,16 @@ pip list | grep google-generativeai
    Edit the `.env` file and add your Google API key:
    ```env
    GOOGLE_API_KEY=your_google_api_key_here
+   CHROMA_DB_PATH=chroma_db
+   COLLECTION_NAME=policy_documents
+   GEMINI_MODEL=gemini-2.0-flash
+   CHUNK_SIZE=1000
+   CHUNK_OVERLAP=200
    ```
 
 3. **Alternative Configuration Methods**
    - **System Environment Variable**: Set `GOOGLE_API_KEY` in your system environment
+   - **Streamlit Secrets**: Configure in `.streamlit/secrets.toml` for web deployment
    - **Runtime Configuration**: The application will prompt for API key if not found
 
 ### Database Configuration
@@ -124,18 +142,24 @@ The application uses ChromaDB for persistent storage with the following default 
 - **Database Location**: `./chroma_db/`
 - **Collection Name**: `policy_documents`
 - **Embedding Model**: `sentence-transformers/all-MiniLM-L6-v2`
+- **Vector Space**: Cosine similarity
 
 ### Advanced Configuration
 
-Modify RAG parameters in the application code if needed:
+Configure RAG parameters in `.env` file or modify `config.py`:
 ```python
 # Document chunking settings
-chunk_size = 1000          # Characters per chunk
-chunk_overlap = 200        # Overlap between chunks
+CHUNK_SIZE = 1000          # Characters per chunk
+CHUNK_OVERLAP = 200        # Overlap between chunks
 
 # Retrieval settings
-k = 5                      # Number of documents to retrieve
-score_threshold = 0.8      # Relevance threshold
+DEFAULT_K = 5              # Number of documents to retrieve
+SIMILARITY_THRESHOLD = 0.8 # Relevance threshold
+MAX_FILE_SIZE_MB = 10      # Maximum PDF file size
+
+# Model settings
+GEMINI_MODEL = "gemini-2.0-flash"  # Google Gemini model
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 ```
 
 ## 🎯 Usage Guide / How to Run
@@ -152,13 +176,41 @@ score_threshold = 0.8      # Relevance threshold
    ```
 
 2. **Run the Application**
+   
+   **Web Interface (Recommended):**
    ```bash
-   python run.py
+   python main.py --web
+   ```
+   
+   **Or run Streamlit directly:**
+   ```bash
+   streamlit run web.py --server.port=8504
    ```
 
 3. **Access the Interface**
-   - Open your browser and navigate to `http://localhost:8501`
+   - Open your browser and navigate to `http://localhost:8504`
    - The application will automatically initialize the database
+
+### Command Line Interface
+
+The application also supports terminal-based operations:
+
+```bash
+# Upload a PDF document
+python main.py --upload document.pdf
+
+# Ask a question
+python main.py --query "What does clause 5.2 mean?"
+
+# Show database statistics
+python main.py --stats
+
+# Clear database
+python main.py --clear
+
+# Show help
+python main.py --help
+```
 
 ### Using the Application
 
@@ -190,33 +242,120 @@ Try these example questions:
   - Shows document count and database size before clearing
   - Automatically reinitializes the database after clearing
 
+### Performance Testing
+
+Run comprehensive performance tests to analyze system performance:
+
+```bash
+# Run performance analysis with current data
+python test_performance.py --show-current
+
+# Analyze custom performance data
+python test_performance.py --input performance_report.json --output summary.md
+```
+
+**Performance Metrics Tracked:**
+- Vector search response times
+- Document processing speeds
+- Memory usage patterns
+- Embedding generation performance
+- Database storage rates
+- End-to-end query processing times
+- System resource utilization
+- Component initialization times
+
+**Performance Testing Features:**
+- Live performance testing of all RAG components
+- Automated benchmark generation with recommendations
+- Historical performance data analysis
+- Performance rating system (Excellent/Good/Acceptable/Poor)
+- Comprehensive system health checks
+- Memory and CPU usage monitoring
+
 
 ## ✨ Features
 
 ### Core Features
 - **📄 PDF Document Processing**: Upload and process policy documents, regulations, and legal texts
 - **🤖 Intelligent Q&A**: Natural language question answering with contextual understanding
-- **💾 Persistent Storage**: Local ChromaDB database for document persistence
-- **📚 Source Citations**: View exact document sections used for each response
+- **💾 Persistent Storage**: Local ChromaDB vector database for document persistence
+- **📚 Source Citations**: View exact document sections used for each response with relevance scores
 - **🔄 Automated Database Management**: Automatic health monitoring and recovery
-- **🗑️ Database Clear Functionality**: Safe database clearing with confirmation
+- **🗑️ Database Clear Functionality**: Safe database clearing with two-step confirmation
 - **📊 Database Statistics**: Real-time database metrics and health monitoring
 - **🎨 Modern UI**: Clean, responsive Streamlit interface
+- **💻 Dual Interface**: Both web interface and command-line interface support
 
 ### Advanced Features
-- **🧠 RAG Pipeline**: Advanced retrieval-augmented generation for accurate responses
-- **🔍 Semantic Search**: Vector-based document retrieval with relevance scoring
-- **⚡ Real-time Processing**: Instant responses with efficient caching
-- **🛡️ Error Handling**: Robust error handling with graceful fallbacks
-- **📊 Database Diagnostics**: Real-time database status monitoring
-- **🔧 Configurable Parameters**: Customizable chunking and retrieval settings
+- **🧠 RAG Pipeline**: Complete retrieval-augmented generation implementation
+- **🔍 Semantic Search**: HuggingFace embeddings with cosine similarity search
+- **⚡ Real-time Processing**: Efficient document chunking and vector storage
+- **🛡️ Error Handling**: Robust error handling with graceful fallbacks and user feedback
+- **📊 Performance Testing**: Built-in performance analysis and benchmarking tools
+- **🔧 Configurable Parameters**: Environment-based configuration for all RAG settings
+- **📈 Performance Monitoring**: Detailed performance metrics and optimization recommendations
 
 ### Technical Features
-- **🚀 Google Gemini Integration**: Latest AI model for high-quality responses
-- **📈 Scalable Architecture**: Efficient document processing and storage
-- **🔒 Secure Configuration**: Environment-based API key management
+- **🚀 Google Gemini 2.0 Flash**: Latest AI model for high-quality responses
+- **📈 Scalable Architecture**: Modular design with separate components for database, RAG, and web interface
+- **🔒 Secure Configuration**: Environment-based API key management with multiple fallback options
 - **🌐 Cross-platform**: Works on Windows, macOS, and Linux
-- **📱 Responsive Design**: Mobile-friendly interface
+- **📱 Responsive Design**: Mobile-friendly Streamlit interface
+- **🔄 Automatic Recovery**: Database connection recovery and component initialization
+- **📊 Performance Analytics**: Comprehensive performance testing and analysis capabilities
+
+## 🔧 Troubleshooting
+
+### Common Issues
+
+**1. Google API Key Issues**
+```bash
+# Error: Google API Key not found
+# Solution: Check your .env file or environment variables
+echo $GOOGLE_API_KEY  # Linux/macOS
+echo %GOOGLE_API_KEY%  # Windows
+```
+
+**2. ChromaDB Connection Issues**
+```bash
+# Error: Database connection failed
+# Solution: Clear and reinitialize database
+python main.py --clear
+```
+
+**3. PDF Processing Errors**
+```bash
+# Error: Failed to process PDF
+# Solutions:
+# - Check file size (max 10MB)
+# - Ensure PDF contains readable text
+# - Try a different PDF file
+```
+
+**4. Memory Issues**
+```bash
+# Error: Out of memory during processing
+# Solutions:
+# - Reduce CHUNK_SIZE in config
+# - Process smaller documents
+# - Restart the application
+```
+
+**5. Performance Issues**
+```bash
+# Run performance diagnostics
+python test_performance.py --test-live
+
+# Check system resources
+python test_performance.py --benchmark
+```
+
+### System Requirements
+
+- **Python**: 3.8 or higher
+- **Memory**: Minimum 4GB RAM (8GB recommended)
+- **Storage**: 1GB free space for database and models
+- **Internet**: Required for initial model downloads and API calls
 
 ## 👨‍💻 Author Information
 
